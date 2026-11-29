@@ -237,9 +237,10 @@
         
         /* 인라인 코드 */
         .rich-editor code, .soap-text code {
-            background: #2b2d31 !important;
-            color: #dbdee1 !important;
-            padding: 2px 6px !important;
+            background: #232529 !important;
+            color: #e2e4e8 !important;
+            border: 1px solid #363940 !important;
+            padding: 1px 6px !important;
             border-radius: 4px !important;
             font-family: Consolas, 'Courier New', monospace !important;
             font-size: 0.88em !important;
@@ -247,8 +248,8 @@
 
         /* 여러 줄 코드 블록 */
         .rich-editor pre, .soap-text pre {
-            background: #141517 !important;
-            border: 1px solid var(--border-color) !important;
+            background: #16171a !important;
+            border: 1px solid #363940 !important;
             border-radius: 5px !important;
             padding: 10px 14px !important;
             margin: 8px 0 !important;
@@ -261,7 +262,7 @@
             background: transparent !important;
             border: none !important;
             padding: 0 !important;
-            color: #dbdee1 !important;
+            color: #e2e4e8 !important;
             font-family: Consolas, 'Courier New', monospace !important;
             font-size: 0.9em !important;
             line-height: 1.5 !important;
@@ -271,7 +272,7 @@
 
         /* 인용구 */
         .rich-editor blockquote, .soap-text blockquote {
-            border-left: 4px solid #545861; margin: 6px 0; padding: 4px 12px;
+            border-left: 4px solid #545861; margin: 6px 0; padding: 6px 12px;
             background: rgba(255, 255, 255, 0.04); color: #cfd2d8; border-radius: 0 4px 4px 0;
         }
 
@@ -557,73 +558,327 @@
             return doc.body.innerHTML;
         }
 
+        // ============================================================
+        // ★ 줄 단위 모델 기반 인용구 / 서식 제어
+        // ============================================================
+        const MARK_START = '\uE000';
+        const MARK_END = '\uE001';
+        const INLINE_FORMAT_TAGS = new Set(['B', 'STRONG', 'I', 'EM', 'U', 'S', 'STRIKE', 'DEL', 'CODE']);
+
+        function escapeHTML(str) {
+            return str
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;');
+        }
+
+        function getActiveEditorRange() {
+            const selection = window.getSelection();
+            if (!selection || selection.rangeCount === 0) return null;
+            const range = selection.getRangeAt(0);
+            const node = range.commonAncestorContainer;
+            const el = node.nodeType === 1 ? node : node.parentElement;
+            const editor = el ? el.closest('.rich-editor') : null;
+            if (!editor) return null;
+            return { selection, range, editor };
+        }
+
+        function insertSelectionMarkers(range) {
+            const endRange = range.cloneRange();
+            endRange.collapse(false);
+            endRange.insertNode(document.createTextNode(MARK_END));
+
+            const startRange = range.cloneRange();
+            startRange.collapse(true);
+            startRange.insertNode(document.createTextNode(MARK_START));
+        }
+
+        // 에디터 DOM을 [{ html, type: 'normal' | 'quote' | 'code' }] 배열로 직렬화
+        function parseEditorToLines(editor) {
+            const lines = [];
+            let currentHtml = '';
+            let currentType = 'normal';
+            let justClosedBlock = false;
+
+            function flushLine() {
+                lines.push({ html: currentHtml, type: currentType });
+                currentHtml = '';
+                justClosedBlock = false;
+            }
+
+            function walk(node, inlineTags = []) {
+                if (node.nodeType === Node.TEXT_NODE) {
+                    const parts = node.nodeValue.split('\n');
+                    for (let i = 0; i < parts.length; i++) {
+                        if (i > 0) flushLine();
+                        if (parts[i].length > 0) {
+                            let piece = escapeHTML(parts[i]);
+                            for (let t = inlineTags.length - 1; t >= 0; t--) {
+                                piece = `<${inlineTags[t]}>${piece}</${inlineTags[t]}>`;
+                            }
+                            currentHtml += piece;
+                            justClosedBlock = false;
+                        }
+                    }
+                    return;
+                }
+
+                if (node.nodeType !== Node.ELEMENT_NODE) return;
+                const tag = node.tagName;
+
+                if (tag === 'BR') {
+                    flushLine();
+                    return;
+                }
+
+                if (tag === 'BLOCKQUOTE' || tag === 'PRE') {
+                    if (currentHtml !== '') flushLine();
+                    const prevType = currentType;
+                    const prevCount = lines.length;
+                    currentType = (tag === 'BLOCKQUOTE') ? 'quote' : 'code';
+
+                    Array.from(node.childNodes).forEach(child => walk(child, []));
+
+                    if (currentHtml !== '' || lines.length === prevCount) {
+                        flushLine();
+                    }
+                    currentType = prevType;
+                    justClosedBlock = true;
+                    return;
+                }
+
+                if (tag === 'DIV' || tag === 'P') {
+                    if (currentHtml !== '' || !justClosedBlock) {
+                        if (lines.length > 0 || currentHtml !== '') {
+                            flushLine();
+                        }
+                    }
+                    const prevCount = lines.length;
+                    Array.from(node.childNodes).forEach(child => walk(child, inlineTags));
+                    if (currentHtml !== '' || lines.length === prevCount) {
+                        flushLine();
+                    }
+                    justClosedBlock = true;
+                    return;
+                }
+
+                const nextInlineTags = INLINE_FORMAT_TAGS.has(tag)
+                    ? [...inlineTags, tag.toLowerCase()]
+                    : inlineTags;
+
+                Array.from(node.childNodes).forEach(child => walk(child, nextInlineTags));
+            }
+
+            Array.from(editor.childNodes).forEach(child => walk(child, []));
+            if (currentHtml !== '' || lines.length === 0) {
+                flushLine();
+            }
+
+            return lines;
+        }
+
+        // 마커가 포함된 줄 목록에서 선택된 줄 인덱스 판별
+        function detectSelectedLines(lines, isCollapsedSelection) {
+            const visibleInRange = [];
+            let collecting = false;
+            for (const line of lines) {
+                const plain = line.html.replace(/<[^>]+>/g, '');
+                for (const ch of plain) {
+                    if (ch === MARK_START) collecting = true;
+                    else if (ch === MARK_END) collecting = false;
+                    else if (collecting) visibleInRange.push(ch);
+                }
+            }
+            const hasVisibleSelection = !isCollapsedSelection && visibleInRange.length > 0;
+
+            let inSelection = false;
+            for (const line of lines) {
+                const hasStart = line.html.includes(MARK_START);
+                const hasEnd = line.html.includes(MARK_END);
+
+                if (hasStart && hasEnd) {
+                    line.selected = true;
+                    inSelection = false;
+                } else if (hasStart) {
+                    line.selected = true;
+                    inSelection = true;
+                } else if (hasEnd) {
+                    const plainBeforeEnd = line.html.split(MARK_END)[0].replace(/<[^>]+>/g, '');
+                    if (hasVisibleSelection && plainBeforeEnd === '') {
+                        line.selected = false;
+                    } else {
+                        line.selected = true;
+                    }
+                    inSelection = false;
+                } else {
+                    line.selected = inSelection;
+                }
+            }
+        }
+
+        // 줄 배열을 다시 에디터 HTML로 렌더링하고 커서/선택 영역 복원
+        function renderLinesAndRestoreSelection(editor, lines, selection) {
+            let html = '';
+            let i = 0;
+
+            while (i < lines.length) {
+                const line = lines[i];
+
+                if (line.type === 'quote') {
+                    const group = [];
+                    while (i < lines.length && lines[i].type === 'quote') {
+                        group.push(lines[i].html);
+                        i++;
+                    }
+                    let inner = group.join('<br>');
+                    if (group[group.length - 1].replace(MARK_START, '').replace(MARK_END, '') === '') {
+                        inner += '<br>';
+                    }
+                    html += `<blockquote>${inner}</blockquote>`;
+                } else if (line.type === 'code') {
+                    const group = [];
+                    while (i < lines.length && lines[i].type === 'code') {
+                        group.push(lines[i].html.replace(/<[^>]+>/g, ''));
+                        i++;
+                    }
+                    html += `<pre><code>${group.join('\n')}</code></pre>`;
+                } else {
+                    if (i > 0 && lines[i - 1].type === 'normal') {
+                        html += '<br>';
+                    }
+                    html += line.html;
+                    const isEmptyNormal = line.html.replace(MARK_START, '').replace(MARK_END, '') === '';
+                    if (isEmptyNormal) {
+                        const isLast = (i === lines.length - 1);
+                        const nextIsBlock = (i + 1 < lines.length && lines[i + 1].type !== 'normal');
+                        if (isLast || nextIsBlock) {
+                            html += '<br>';
+                        }
+                    }
+                    i++;
+                }
+            }
+
+            editor.innerHTML = html;
+
+            // 마커 위치로 Selection 복원 후 마커 제거
+            let startPoint = null;
+            let endPoint = null;
+
+            const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+            const textNodes = [];
+            let tNode;
+            while ((tNode = walker.nextNode())) {
+                textNodes.push(tNode);
+            }
+
+            for (const node of textNodes) {
+                let val = node.nodeValue;
+                const sIdx = val.indexOf(MARK_START);
+                if (sIdx !== -1) {
+                    val = val.slice(0, sIdx) + val.slice(sIdx + 1);
+                    node.nodeValue = val;
+                    startPoint = { node, offset: sIdx };
+                }
+                const eIdx = val.indexOf(MARK_END);
+                if (eIdx !== -1) {
+                    val = val.slice(0, eIdx) + val.slice(eIdx + 1);
+                    node.nodeValue = val;
+                    endPoint = { node, offset: eIdx };
+                }
+            }
+
+            if (startPoint && endPoint) {
+                const restored = document.createRange();
+                restored.setStart(startPoint.node, startPoint.offset);
+                restored.setEnd(endPoint.node, endPoint.offset);
+                selection.removeAllRanges();
+                selection.addRange(restored);
+            }
+        }
+
         function applyFormat(command, value = null) {
             document.execCommand(command, false, value);
         }
 
-        function unwrapBlockquote(bq) {
-            if (!bq || !bq.parentNode) return;
-            const parent = bq.parentNode;
-            while (bq.firstChild) {
-                parent.insertBefore(bq.firstChild, bq);
-            }
-            parent.removeChild(bq);
-        }
-
         function applyQuote() {
-            const selection = window.getSelection();
-            if (!selection || selection.rangeCount === 0) return;
-            
-            let node = selection.anchorNode;
-            let el = node ? (node.nodeType === 1 ? node : node.parentElement) : null;
-            let bq = el ? el.closest('blockquote') : null;
+            const ctx = getActiveEditorRange();
+            if (!ctx) return;
+            const { selection, range, editor } = ctx;
+            const isCollapsed = range.collapsed;
 
-            if (bq) {
-                unwrapBlockquote(bq);
-            } else {
-                document.execCommand('formatBlock', false, 'blockquote');
-            }
+            insertSelectionMarkers(range);
+            const lines = parseEditorToLines(editor);
+            detectSelectedLines(lines, isCollapsed);
+
+            const selectedLines = lines.filter(l => l.selected);
+            if (selectedLines.length === 0) return;
+
+            // 선택한 줄이 모두 이미 인용구면 해제, 아니면 인용구로 전환
+            const allQuoted = selectedLines.every(l => l.type === 'quote');
+            const targetType = allQuoted ? 'normal' : 'quote';
+            selectedLines.forEach(l => { l.type = targetType; });
+
+            renderLinesAndRestoreSelection(editor, lines, selection);
         }
 
         function removeAllFormat() {
-            document.execCommand('removeFormat', false, null);
+            const ctx = getActiveEditorRange();
+            if (!ctx) return;
+            const { selection, range, editor } = ctx;
+            const isCollapsed = range.collapsed;
 
-            const selection = window.getSelection();
-            if (!selection || selection.rangeCount === 0) return;
-            const range = selection.getRangeAt(0);
-
-            let node = selection.anchorNode;
-            let el = node ? (node.nodeType === 1 ? node : node.parentElement) : null;
-            let bq = el ? el.closest('blockquote') : null;
-            if (bq) {
-                unwrapBlockquote(bq);
+            // 1. 선택 범위 내 인라인 서식(굵게/기울임/밑줄/취소선/인라인 코드) 제거
+            if (!isCollapsed) {
+                document.execCommand('removeFormat', false, null);
+                const curRange = selection.getRangeAt(0);
+                Array.from(editor.querySelectorAll('code')).forEach(code => {
+                    if (!code.closest('pre') && curRange.intersectsNode(code)) {
+                        code.replaceWith(document.createTextNode(code.textContent));
+                    }
+                });
+            } else {
+                const node = range.startContainer;
+                const el = node.nodeType === 1 ? node : node.parentElement;
+                const inlineCode = el ? el.closest('code') : null;
+                if (inlineCode && !inlineCode.closest('pre')) {
+                    const txt = document.createTextNode(inlineCode.textContent);
+                    inlineCode.replaceWith(txt);
+                    const r = document.createRange();
+                    r.setStart(txt, txt.nodeValue.length);
+                    r.collapse(true);
+                    selection.removeAllRanges();
+                    selection.addRange(r);
+                }
             }
 
-            let common = range.commonAncestorContainer;
-            let commonEl = common ? (common.nodeType === 1 ? common : common.parentElement) : null;
-            if (commonEl) {
-                const quotes = commonEl.querySelectorAll ? commonEl.querySelectorAll('blockquote') : [];
-                quotes.forEach(q => unwrapBlockquote(q));
-            }
+            // 2. 선택된 줄의 인용구 및 코드 블록 해제 (다른 위치의 인용구는 유지)
+            const latestRange = selection.rangeCount > 0 ? selection.getRangeAt(0) : range;
+            insertSelectionMarkers(latestRange);
+            const lines = parseEditorToLines(editor);
+            detectSelectedLines(lines, isCollapsed);
 
-            let code = el ? el.closest('pre, code') : null;
-            if (code) {
-                code.replaceWith(document.createTextNode(code.textContent));
-            }
+            lines.forEach(l => {
+                if (l.selected && (l.type === 'quote' || l.type === 'code')) {
+                    l.type = 'normal';
+                }
+            });
+
+            renderLinesAndRestoreSelection(editor, lines, selection);
         }
 
         function applyCode() {
-            const selection = window.getSelection();
-            if (!selection || selection.rangeCount === 0) return;
-            const range = selection.getRangeAt(0);
+            const ctx = getActiveEditorRange();
+            if (!ctx) return;
+            const { selection, range, editor } = ctx;
             if (range.collapsed) return;
 
-            let node = selection.anchorNode;
-            let el = node ? (node.nodeType === 1 ? node : node.parentElement) : null;
-            let parentCode = el ? el.closest('code, pre') : null;
-            if (parentCode) {
-                const text = parentCode.textContent;
-                parentCode.replaceWith(document.createTextNode(text));
+            const node = range.commonAncestorContainer;
+            const el = node.nodeType === 1 ? node : node.parentElement;
+            const parentCode = el ? el.closest('code, pre') : null;
+            if (parentCode && editor.contains(parentCode)) {
+                parentCode.replaceWith(document.createTextNode(parentCode.textContent));
+                selection.removeAllRanges();
                 return;
             }
 
@@ -642,6 +897,39 @@
                 selection.removeAllRanges();
             }
         }
+
+        // 인용구 내 빈 줄에서 Enter 또는 Backspace 입력 시 인용구 바깥으로 탈출
+        document.querySelectorAll('.rich-editor').forEach(editor => {
+            editor.addEventListener('keydown', (e) => {
+                if ((e.key === 'Enter' && !e.shiftKey && !e.isComposing) || e.key === 'Backspace') {
+                    const sel = window.getSelection();
+                    if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return;
+                    const range = sel.getRangeAt(0);
+                    const node = range.startContainer;
+                    const el = node.nodeType === 1 ? node : node.parentElement;
+                    const bq = el ? el.closest('blockquote') : null;
+                    if (!bq || !editor.contains(bq)) return;
+
+                    insertSelectionMarkers(range);
+                    const lines = parseEditorToLines(editor);
+                    detectSelectedLines(lines, true);
+
+                    const currentLine = lines.find(l => l.selected);
+                    const plainContent = currentLine
+                        ? currentLine.html.replace(MARK_START, '').replace(MARK_END, '').replace(/<[^>]+>/g, '').trim()
+                        : 'non-empty';
+
+                    if (currentLine && currentLine.type === 'quote' && plainContent === '') {
+                        e.preventDefault();
+                        currentLine.type = 'normal';
+                        renderLinesAndRestoreSelection(editor, lines, sel);
+                    } else {
+                        // 조건에 해당하지 않으면 마커만 원복
+                        renderLinesAndRestoreSelection(editor, lines, sel);
+                    }
+                }
+            });
+        });
 
         function formatViewerContent(html) {
             if (!html || html.trim() === '' || html === '-') {
